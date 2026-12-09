@@ -4,13 +4,16 @@ from torch.nn import functional as F
 
 # hyperparameters
 batch_size = 32 # how many independent sequences will we process in parallel?
-block_size = 8  # what is the maximum context length for predictions?
-max_iters = 5000 # increased iterations as the learning_rate is now lowered
+block_size = 256  # what is the maximum context length for predictions?
+max_iters = 10000 # increased iterations as the learning_rate is now lowered
 eval_interval = 500
-learning_rate = 1e-3 # self-attention cannot tolerate very high learning rates
+learning_rate = 3e-4 # neural net is much bigger, hence lower learning rate
 device = 'cuda' if torch.cuda.is_available() else 'cpu'
-eval_iters = 200
-n_emb = 32
+eval_iters = 50
+n_emb = 256
+n_head = 8
+n_layer = 4
+dropout = 0.2
 
 torch.manual_seed(1337)
 
@@ -65,6 +68,7 @@ class Head(nn.Module):
         self.query = nn.Linear(n_emb, head_size, bias=False)
         self.value = nn.Linear(n_emb, head_size, bias=False)
         self.register_buffer('tril', torch.tril(torch.ones(block_size, block_size)))
+        self.dropout = nn.Dropout(dropout)
 
     def forward(self, x):
         B, T, C = x.shape
@@ -74,6 +78,7 @@ class Head(nn.Module):
         wei = q @ k.transpose(-2,-1) * C**-0.5 # (B, T, C) @ (B, T, C) --> (B, T, T)
         wei = wei.masked_fill(self.tril[:T, :T] == 0, float('-inf')) # (B, T, T)
         wei = F.softmax(wei, dim=-1) # (B, T, T)
+        wei = self.dropout(wei)
         # perform the weighted aggregation of the values
         v = self.value(x) # (B, T, C)
         out = wei @ v # (B, T, T) @ (B, T, C) -> (B, T, C)
@@ -84,15 +89,24 @@ class MultiHeadAttention(nn.Module):
     def __init__(self, num_heads, head_size):
         super().__init__()
         self.heads = nn.ModuleList((Head(head_size) for _ in range(num_heads)))
+        self.proj = nn.Linear(n_emb, n_emb)
+        self.dropout = nn.Dropout(dropout)
 
     def forward(self, x):
-        return torch.cat([h(x) for h in self.heads], dim=-1)
+        out = torch.cat([h(x) for h in  self.heads], dim=-1)
+        out = self.dropout(self.proj(out))
+        return out
 
 class FeedForward(nn.Module):
     """ a simple linear layer followed by non-linearity """
     def __init__(self, n_emb):
         super().__init__()
-        self.net = nn.Sequential(nn.Linear(n_emb, n_emb), nn.ReLU(),)
+        self.net = nn.Sequential(
+            nn.Linear(n_emb, 4 * n_emb),
+            nn.ReLU(),
+            nn.Linear(4 * n_emb, n_emb),
+            nn.Dropout(dropout),
+        )
 
     def forward(self, x):
         return self.net(x)
@@ -105,10 +119,13 @@ class Block(nn.Module):
         head_size = n_emb // n_head
         self.sa = MultiHeadAttention(n_head, head_size)
         self.ffwd = FeedForward(n_emb)
+        self.ln1 = nn.LayerNorm(n_emb)
+        self.ln2 = nn.LayerNorm(n_emb)
 
     def forward(self, x):
-        x = self.sa(x)
-        x = self.ffwd(x)
+        # residual connections
+        x = x + self.sa(x) # we fork off do some computation and come back
+        x = x + self.ffwd(x) # again
         return x
 
 # super simple bigram model
@@ -118,11 +135,8 @@ class BigramLanguageModel(nn.Module):
         # each token directly reads off the logits for the next token from a lookup table
         self.token_embedding_table = nn.Embedding(vocab_size, n_emb)
         self.position_embedding_table = nn.Embedding(block_size, n_emb)
-        self.blocks = nn.Sequential(
-            Block(n_emb, n_head=4),
-            Block(n_emb, n_head=4),
-            Block(n_emb, n_head=4),
-        )
+        self.blocks = nn.Sequential(*[Block(n_emb, n_head=n_head) for _ in range(n_layer)])
+        self.ln_f = nn.LayerNorm(n_emb) # final layer norm
         self.lm_head = nn.Linear(n_emb, vocab_size)
 
     def forward(self, idx, targets=None):
