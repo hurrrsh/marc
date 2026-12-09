@@ -15,7 +15,7 @@ n_head = 8
 n_layer = 4
 dropout = 0.2
 
-torch.manual_seed(1337)
+torch.manual_seed(1777)
 
 with open('tinymarc.txt', 'r', encoding='utf-8') as f:
     text = f.read()
